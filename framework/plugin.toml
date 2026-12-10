@@ -1,0 +1,108 @@
+id = "jkoelker/framework"
+name = "Framework Laptop"
+version = "0.2.0"
+plugin_api = 43
+author = "jkoelker"
+icon = "device-laptop"
+description = "Framework fan control, battery charge limits, lighting, and hardware diagnostics."
+tags = ["bar", "panel", "service", "hardware", "battery"]
+dependencies = ["framework_tool"]
+
+[[setting]]
+key = "tool_path"
+type = "file"
+label_key = "settings.tool_path"
+default = ""
+
+[[setting]]
+key = "driver"
+type = "select"
+label_key = "settings.driver"
+default = "auto"
+options = [
+    { value = "auto", label_key = "settings.driver_auto" },
+    { value = "cros-ec", label_key = "settings.cros_ec" },
+    { value = "portio", label_key = "settings.portio" },
+]
+
+[[setting]]
+key = "access"
+type = "select"
+label_key = "settings.access"
+description_key = "settings.access_description"
+default = "auto"
+options = [
+    { value = "auto", label_key = "settings.access_auto" },
+    { value = "polkit", label_key = "settings.access_polkit" },
+    { value = "sudo", label_key = "settings.access_sudo" },
+    { value = "direct", label_key = "settings.access_direct" },
+]
+
+[[setting]]
+key = "refresh_interval"
+type = "int"
+label_key = "settings.refresh_interval"
+description_key = "settings.refresh_interval_description"
+default = 15
+min = 5
+max = 120
+
+[[setting]]
+key = "force_haptic_touchpad"
+type = "bool"
+label_key = "settings.force_haptic_touchpad"
+default = false
+
+[[widget]]
+id = "bar"
+entry = "bar.luau"
+
+  [widget.actions]
+  left = "panel-toggle jkoelker/framework:panel"
+  right = "plugin jkoelker/framework:service all refresh"
+
+  [[widget.setting]]
+  key = "show_fan_speed"
+  type = "bool"
+  label_key = "settings.show_fan_speed"
+  default = true
+
+  [[widget.setting]]
+  key = "show_charge_limit"
+  type = "bool"
+  label_key = "settings.show_charge_limit"
+  default = true
+
+[[panel]]
+id = "panel"
+entry = "panel.luau"
+width = 510
+height = 625
+placement = "attached"
+position = "auto"
+open_near_click = true
+
+  [[panel.setting]]
+  key = "diagnostic_refresh_interval"
+  type = "int"
+  label_key = "settings.diagnostic_refresh_interval"
+  description_key = "settings.diagnostic_refresh_interval_description"
+  default = 2
+  min = 1
+  max = 300
+
+  [[panel.setting]]
+  key = "collapse_temperatures"
+  type = "bool"
+  label_key = "settings.collapse_temperatures"
+  default = false
+
+  [[panel.setting]]
+  key = "collapse_custom_fan_controls"
+  type = "bool"
+  label_key = "settings.collapse_custom_fan_controls"
+  default = true
+
+[[service]]
+id = "service"
+entry = "service.luau"

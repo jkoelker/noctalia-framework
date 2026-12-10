@@ -1,0 +1,10 @@
+[[plugin]]
+id = "jkoelker/framework"
+name = "Framework Laptop"
+version = "0.2.0"
+plugin_api = 43
+author = "jkoelker"
+icon = "device-laptop"
+description = "Framework fan control, battery charge limits, lighting, and hardware diagnostics."
+tags = ["bar", "panel", "service", "hardware", "battery"]
+dependencies = ["framework_tool"]
