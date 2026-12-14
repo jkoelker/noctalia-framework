@@ -48,6 +48,18 @@ min = 5
 max = 120
 
 [[setting]]
+key = "touchscreen_default"
+type = "select"
+label_key = "settings.touchscreen_default"
+default = "unchanged"
+options = [
+    { value = "unchanged", label_key = "settings.touchscreen_unchanged" },
+    { value = "remember", label_key = "settings.touchscreen_remember" },
+    { value = "on", label_key = "ui.on" },
+    { value = "off", label_key = "ui.off" },
+]
+
+[[setting]]
 key = "force_haptic_touchpad"
 type = "bool"
 label_key = "settings.force_haptic_touchpad"

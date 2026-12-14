@@ -316,6 +316,16 @@ local function lighting()
     return section(tr("ui.lighting"), body)
 end
 
+local function touchscreen()
+    local controls = { ui.label({ text = tr("ui.touchscreen"), fontSize = 16, fontWeight = "bold", flexGrow = 1 }) }
+    for _, value in ipairs({ "on", "off" }) do
+        table.insert(controls, button(tr("ui." .. value), function()
+            send("touchscreen", value)
+        end, true, snapshot.touchscreen == value))
+    end
+    return ui.row({ gap = 8, align = "center", padding = 12, radius = 10, fill = "surface_container" }, controls)
+end
+
 local function touchpad()
     local forceLabels = { low = "ui.light", medium = "ui.medium", high = "ui.firm" }
     local intensities, forces = {}, {}
@@ -478,7 +488,12 @@ render = function()
         }),
     }
     if tab == "controls" then
-        local body = { battery(), fans(), lighting() }
+        local body = { battery() }
+        if snapshot.touchscreen then
+            table.insert(body, touchscreen())
+        end
+        table.insert(body, fans())
+        table.insert(body, lighting())
         if snapshot.hapticTouchpad then
             table.insert(body, touchpad())
         end
