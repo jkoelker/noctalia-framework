@@ -1,0 +1,5 @@
+ACTION=="add|change", SUBSYSTEM=="input", \
+  ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{ID_INTEGRATION}=="internal", \
+  TEST=="inhibited", \
+  RUN+="/usr/bin/chgrp video /sys%p/inhibited", \
+  RUN+="/usr/bin/chmod g+w /sys%p/inhibited"

@@ -218,15 +218,157 @@ local function finishOperation()
     end
 end
 
-local function refresh()
+local function failure(message)
+    state.failed = true
+    noctalia.notifyError("Framework Laptop", message)
+end
+
+local laptop12 = model:match("^Laptop 12") ~= nil
+local inhibitPath
+local seenTouchscreen = false
+local appliedDefault
+local nextTouchscreenScan = 0
+
+local function touchscreenChoicePath()
+    local dir, err = noctalia.pluginDataDir()
+    if not dir then
+        failure(err)
+        return
+    end
+    return dir .. "/touchscreen"
+end
+
+local function saveTouchscreenChoice(value)
+    local path = touchscreenChoicePath()
+    if path then
+        local saved, err = noctalia.writeFile(path, value)
+        if not saved then failure(err) end
+    end
+end
+
+local function refreshTouchscreen()
+    local value = noctalia.string.trim(inhibitPath and noctalia.readFile(inhibitPath) or "")
+    state.touchscreen = if value == "0" then "on" elseif value == "1" then "off" else nil
+end
+
+local function writeTouchscreen(value, remember, done)
+    local function complete(err)
+        if err then
+            failure(err)
+        else
+            state.failed = false
+            if remember then saveTouchscreenChoice(value) end
+        end
+        done()
+    end
+    if laptop12 then
+        run({ "--touchscreen-enable", tostring(value == "on") }, function(_, err)
+            complete(err)
+        end)
+        return
+    end
+
+    local function verify(result)
+        refreshTouchscreen()
+        if not result or result.exitCode ~= 0 then
+            complete(tr("error.touchscreen_access"))
+        elseif state.touchscreen ~= value then
+            complete(tr("error.verify_setting"))
+        else
+            complete()
+        end
+    end
+    local started = noctalia.runAsync({ "/bin/sh", "-c", [[printf '%s\n' "$1" > "$2"]],
+        "framework-touchscreen", if value == "on" then "0" else "1", inhibitPath }, verify, 5000)
+    if not started then
+        verify(nil)
+    end
+end
+
+local function applyTouchscreenDefault(done)
+    local mode = noctalia.getConfig("touchscreen_default") or "unchanged"
+    if mode == appliedDefault then
+        done()
+        return
+    end
+    -- Apply once per device or preference change, never on ordinary refreshes.
+    appliedDefault = mode
+    local target = mode
+    if mode == "remember" then
+        local path = touchscreenChoicePath()
+        target = path and noctalia.readFile(path)
+    end
+    if (target == "on" or target == "off") and target ~= state.touchscreen then
+        writeTouchscreen(target, false, done)
+    else
+        done()
+    end
+end
+
+local function updateTouchscreen(discover, done)
+    if laptop12 then
+        -- framework_tool can set touch input but cannot report its state.
+        state.touchscreen = "unknown"
+    else
+        refreshTouchscreen()
+    end
+    if state.touchscreen then
+        applyTouchscreenDefault(done)
+        return
+    end
+    -- A known screen can return at a different path. Panel refreshes must
+    -- neither reset the retry deadline nor trigger a scan on every tick.
+    if not discover and not inhibitPath then
+        local retry = seenTouchscreen or (noctalia.getConfig("touchscreen_default") or "unchanged") ~= "unchanged"
+        if not retry or os.time() < nextTouchscreenScan then
+            done()
+            return
+        end
+    end
+
+    -- Dry-run lists paths without sending events. Check BUS_I2C (0018)
+    -- here because the legacy udev rule also permits external touchscreens.
+    inhibitPath = nil
+    appliedDefault = nil
+    nextTouchscreenScan = os.time() + (noctalia.getConfig("refresh_interval") or 15)
+    local started = noctalia.runAsync({
+        "udevadm", "trigger", "--dry-run", "--verbose", "--subsystem-match=input",
+        "--sysname-match=input[0-9]*", "--property-match=ID_INPUT_TOUCHSCREEN=1",
+    }, function(result)
+        if result.exitCode == 0 then
+            for path in result.stdout:gmatch("[^\r\n]+") do
+                if path:match("^/sys/devices/.+/input%d+$")
+                    and noctalia.string.trim(noctalia.readFile(path .. "/id/bustype") or "") == "0018" then
+                    inhibitPath = path .. "/inhibited"
+                    refreshTouchscreen()
+                    if state.touchscreen then
+                        seenTouchscreen = true
+                        applyTouchscreenDefault(done)
+                        return
+                    end
+                    inhibitPath = nil
+                end
+            end
+        end
+        done()
+    end, 5000)
+    if not started then
+        done()
+    end
+end
+
+local function refresh(discover)
     local keys = { "thermal", "charge", "power", "keyboard", "button" }
     local driver, access, path = readSettings()
     busy = true
+    local function complete()
+        state.readingsUpdatedAt = os.time()
+        nextRefresh = state.readingsUpdatedAt + (noctalia.getConfig("refresh_interval") or 15)
+        finishOperation()
+    end
     local function step(index)
         if index > #keys then
-            state.readingsUpdatedAt = os.time()
-            nextRefresh = state.readingsUpdatedAt + (noctalia.getConfig("refresh_interval") or 15)
-            finishOperation()
+            updateTouchscreen(discover, complete)
             return
         end
         read(keys[index], function()
@@ -339,11 +481,6 @@ local function available(key)
     return state.readings[key] and state.readings[key].value
 end
 
-local function failure(message)
-    state.failed = true
-    noctalia.notifyError("Framework Laptop", message)
-end
-
 local function restoreAuto()
     busy = true
     run({ "--autofanctrl" }, function(_, err)
@@ -386,19 +523,9 @@ local function write(args, key, expected)
     end, driver, access, path)
 end
 
-local function setTouchpad(action, value)
-    local arg = nil
-    local n = integer(value, 0, 100)
-    if action == "haptic" and n and n % 25 == 0 then
-        arg = { "--haptic-intensity", tostring(n) }
-    elseif action == "click-force" and (value == "low" or value == "medium" or value == "high") then
-        arg = { "--click-force", value }
-    end
-    if not arg then
-        return
-    end
+local function writeOnly(args)
     busy = true
-    run(arg, function(_, err)
+    run(args, function(_, err)
         if err then
             failure(err)
         else
@@ -406,6 +533,29 @@ local function setTouchpad(action, value)
         end
         finishOperation()
     end)
+end
+
+local function setTouchpad(action, value)
+    local n = integer(value, 0, 100)
+    if action == "haptic" and n and n % 25 == 0 then
+        writeOnly({ "--haptic-intensity", tostring(n) })
+    elseif action == "click-force" and (value == "low" or value == "medium" or value == "high") then
+        writeOnly({ "--click-force", value })
+    end
+end
+
+local function setTouchscreen(value)
+    if value ~= "on" and value ~= "off" then
+        return
+    end
+    if not laptop12 then
+        refreshTouchscreen()
+        if not state.touchscreen then
+            return
+        end
+    end
+    busy = true
+    writeTouchscreen(value, noctalia.getConfig("touchscreen_default") == "remember", finishOperation)
 end
 
 local function setFan(action, value, fan)
@@ -500,7 +650,7 @@ handle = function(action, value, fan, nonce)
         if busy then
             pendingRefresh = true
         else
-            refresh()
+            refresh(true)
         end
         return
     end
@@ -548,6 +698,8 @@ handle = function(action, value, fan, nonce)
         if levels[value] then
             write({ "--fp-led-level", value }, "button", levels[value])
         end
+    elseif action == "touchscreen" then
+        setTouchscreen(value)
     elseif state.hapticTouchpad and (action == "haptic" or action == "click-force") then
         setTouchpad(action, value)
     end
@@ -579,7 +731,7 @@ function update()
         diagnose(key)
     elseif pendingRefresh then
         pendingRefresh = false
-        refresh()
+        refresh(true)
     elseif os.time() >= nextRefresh then
         refresh()
     end
@@ -595,4 +747,4 @@ function onConfigChanged()
 end
 
 noctalia.setUpdateInterval(1000)
-refresh()
+refresh(true)

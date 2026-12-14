@@ -1,7 +1,7 @@
 # Framework Laptop for Noctalia
 
-Control Framework fan speed and battery charge limits and view hardware
-diagnostics from Noctalia v5.
+Set fan speed and charge limits, adjust lighting and touch input, and
+check hardware diagnostics in Noctalia v5.
 
 | Controls | Diagnostics |
 | --- | --- |
@@ -10,7 +10,7 @@ diagnostics from Noctalia v5.
 ## Install
 
 Install [`framework_tool`](https://github.com/FrameworkComputer/framework-system),
-then add this repository as a Noctalia plugin source:
+then enable the plugin and open its panel:
 
 ```sh
 noctalia msg plugins source add framework git https://github.com/jkoelker/noctalia-framework.git
@@ -18,24 +18,101 @@ noctalia msg plugins enable jkoelker/framework
 noctalia msg panel-open jkoelker/framework:panel
 ```
 
-For a bar shortcut, add **Framework Laptop** from the widget picker.
+For a bar shortcut, select **Framework Laptop** in the widget picker.
 
 ## Hardware access
 
-`framework_tool` needs root to access the embedded controller and read SMBIOS
-tables. Install the [Polkit policy](io.github.jkoelker.noctalia-framework.policy)
-below so Noctalia can run it. If your binary is in `/usr/sbin`, adjust the
-path in the policy. The plugin searches Noctalia’s `PATH` and standard
-binary directories, preferring `/usr/bin` and `/usr/sbin` for Polkit and
-sudo. Set **framework_tool path** in the plugin settings to override
-discovery with an absolute path. With Polkit, it must match the path in
-the policy.
+`framework_tool` needs root to access the embedded controller and read
+SMBIOS tables. **Automatic** uses Polkit when the policy is installed and
+`pkexec` is available. Otherwise it runs the tool directly. The stylus
+battery report requires **Direct** or **Passwordless sudo**.
 
-This policy lets **any process in an active local session** run
-`framework_tool` as root without a prompt, including firmware flashing.
+The plugin searches Noctalia’s `PATH` and standard binary directories,
+preferring `/usr/bin` and `/usr/sbin` when using Polkit or sudo. To use a
+different binary, set **framework_tool path** to its absolute path.
+
+### Polkit
+
+The [Polkit policy](#polkit-policy) lets
+**any process in an active local session** run all `framework_tool` commands
+as root without a prompt, including firmware flashing.
+
+If the plugin uses a path other than `/usr/bin/framework_tool`, update the
+path in both the policy and the `pkexec` command. From the repository root:
 
 ```sh
-sudo tee /usr/share/polkit-1/actions/io.github.jkoelker.noctalia-framework.policy >/dev/null <<'EOF'
+sudo install -m 0644 io.github.jkoelker.noctalia-framework.policy /usr/share/polkit-1/actions/
+pkexec --disable-internal-agent /usr/bin/framework_tool --thermal
+```
+
+## Haptic touchpad
+
+The Laptop 13 Pro shows haptic controls by default. For a compatible
+touchpad on another model, turn on **Force enable haptic touchpad controls**
+in the plugin settings.
+
+## Touchscreen
+
+On both the Laptop 12 and 13 Pro, **Touchscreen default** applies when the
+plugin starts or you change the setting. Choose **Off** or **On** for a
+fixed default, **Remember last choice** to restore your last successful
+panel or keybind change, or **Leave unchanged** to keep the system state.
+
+- **Laptop 12:** `framework_tool --touchscreen-enable` needs no udev rule.
+  Neither button is highlighted because the tool can’t read the current state.
+- **Laptop 13 Pro:** **Controls → Touchscreen** highlights the current state.
+  The plugin also reapplies the default when the touchscreen reconnects.
+
+### Touchscreen permissions
+
+Check `udevadm --version` to choose a rule. Both grant the `video` group
+write access to the touchscreen’s `inhibited` setting, not to raw input events.
+
+- **systemd 260 or later:** Use the [included rule](#udev-rule-for-systemd-260-or-later).
+  It matches only internal touchscreens.
+- **Before systemd 260:** Save the [alternative rule](#udev-rule-for-older-systems)
+  as `99-framework-touchscreen.rules`. It also grants access to **external
+  touchscreens**, though the plugin only controls the built-in touchscreen.
+
+From the directory containing the rule:
+
+```sh
+sudo install -m 0644 99-framework-touchscreen.rules /etc/udev/rules.d/
+sudo udevadm control --reload
+sudo udevadm trigger --action=change --subsystem-match=input \
+  --attr-match=inhibited --property-match=ID_INPUT_TOUCHSCREEN=1
+```
+
+If `id -Gn` doesn’t list `video`, run `sudo usermod -aG video "$(id -un)"`
+and log out and back in. Membership may also grant access to other video devices.
+
+## Keybinds and shortcuts
+
+```sh
+noctalia msg panel-toggle jkoelker/framework:panel
+noctalia msg plugin jkoelker/framework:service all charge 80
+
+noctalia msg plugin jkoelker/framework:service all fan-duty 70
+noctalia msg plugin jkoelker/framework:service all fan-rpm 3500
+noctalia msg plugin jkoelker/framework:service all auto
+
+noctalia msg plugin jkoelker/framework:service all keyboard 50
+noctalia msg plugin jkoelker/framework:service all button 25
+noctalia msg plugin jkoelker/framework:service all button-level auto
+
+noctalia msg plugin jkoelker/framework:service all touchscreen off
+noctalia msg plugin jkoelker/framework:service all touchscreen on
+noctalia msg plugin jkoelker/framework:service all haptic 50
+noctalia msg plugin jkoelker/framework:service all click-force medium
+```
+
+## Permission files
+
+### Polkit policy
+
+[`io.github.jkoelker.noctalia-framework.policy`](io.github.jkoelker.noctalia-framework.policy)
+
+```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE policyconfig PUBLIC "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
   "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
@@ -51,36 +128,30 @@ sudo tee /usr/share/polkit-1/actions/io.github.jkoelker.noctalia-framework.polic
     <annotate key="org.freedesktop.policykit.exec.path">/usr/bin/framework_tool</annotate>
   </action>
 </policyconfig>
-EOF
 ```
 
-Check with `pkexec --disable-internal-agent /usr/bin/framework_tool --thermal`
-using the path in your policy.
-Noctalia picks up the policy in **Automatic** mode. The stylus battery report
-requires **Direct** or **Passwordless sudo**.
+### udev rule for systemd 260 or later
 
-Haptic touchpad controls are shown by default on the Laptop 13 Pro. If you
-installed a compatible haptic touchpad on another model, turn on **Force
-enable haptic touchpad controls** in the Framework Laptop plugin settings.
+[`99-framework-touchscreen.rules`](99-framework-touchscreen.rules)
 
-## Keybinds and shortcuts
-
-Use these commands in keybinds or launcher shortcuts.
-
-```sh
-noctalia msg panel-toggle jkoelker/framework:panel
+```udev
+ACTION=="add|change", SUBSYSTEM=="input", \
+  ENV{ID_INPUT_TOUCHSCREEN}=="1", ENV{ID_INTEGRATION}=="internal", \
+  TEST=="inhibited", \
+  RUN+="/usr/bin/chgrp video /sys%p/inhibited", \
+  RUN+="/usr/bin/chmod g+w /sys%p/inhibited"
 ```
 
-```sh
-noctalia msg plugin jkoelker/framework:service all charge 80
-noctalia msg plugin jkoelker/framework:service all fan-duty 70
-noctalia msg plugin jkoelker/framework:service all fan-rpm 3500
-noctalia msg plugin jkoelker/framework:service all auto
-noctalia msg plugin jkoelker/framework:service all keyboard 50
-noctalia msg plugin jkoelker/framework:service all button 25
-noctalia msg plugin jkoelker/framework:service all button-level auto
-noctalia msg plugin jkoelker/framework:service all haptic 50
-noctalia msg plugin jkoelker/framework:service all click-force medium
+### udev rule for older systems
+
+This version omits [`ID_INTEGRATION`](https://github.com/systemd/systemd/releases/tag/v260),
+which systemd introduced in version 260.
+
+```udev
+ACTION=="add|change", SUBSYSTEM=="input", \
+  ENV{ID_INPUT_TOUCHSCREEN}=="1", TEST=="inhibited", \
+  RUN+="/usr/bin/chgrp video /sys%p/inhibited", \
+  RUN+="/usr/bin/chmod g+w /sys%p/inhibited"
 ```
 
 ## Thermal sensor sources
