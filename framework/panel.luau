@@ -1,580 +1,498 @@
 --!nonstrict
 
-local summarizeDiagnostic = require("./diagnostics.luau")
+local hardware = require("./hardware.luau")
 local sensorName = require("./thermal_sensors.luau")
+local widgets = require("./widgets.luau")
+local makeReports = require("./reports.luau")
 local tr = noctalia.tr
-
+local label, caption, button = widgets.label, widgets.caption, widgets.button
+local iconButton, section = widgets.iconButton, widgets.section
 local snapshot = noctalia.state.get("snapshot") or {}
 local tab = "controls"
-local selectedReport = 1
-local showRaw = false
 local panelOpen = false
-local lastDiagnosticRequest = 0
 local lastControlsRequest = 0
 local drafts = {}
-local pendingSliders = {}
-local pendingLedMode
-local fanId
-local showFanCustom = false
-local showTemperatures = false
-local editLedCustom = false
+local fanId, rpmError, editLedCustom
+local showFanCustom, showTemperatures, showDetails
 local sequence = 0
-
-local diagnostics = {
-    "smart_battery", "thresholds", "power", "usb", "firmware", "sensors", "privacy", "intrusion",
-    "features", "system", "keyboard_controller", "deck", "bay", "expansion_gpu",
-    "expansion_display", "expansion_audio", "stylus", "usb_legacy",
-}
+local render
 
 local function send(action, value, fan)
     sequence += 1
-    local nonce = tostring(noctalia.nowMs()) .. ":" .. sequence
     noctalia.state.set("command", {
         action = action, value = value, fan = fan,
-        nonce = nonce,
-    })
-    return nonce
-end
-
-local function requestDiagnostic(automatic)
-    lastDiagnosticRequest = os.time()
-    send(if automatic then "diagnostic-auto" else "diagnostic", diagnostics[selectedReport])
-end
-
-local function label(text, color)
-    return ui.label({ text = text, fontSize = 13, color = color or "on_surface", maxLines = 3 })
-end
-
-local function caption(text)
-    return label(text, "on_surface_variant")
-end
-
-local function button(text, callback, enabled, selected, glyph, variant)
-    return ui.button({
-        text = text, onClick = callback, enabled = enabled ~= false,
-        selected = selected == true, glyph = glyph, variant = variant,
+        nonce = tostring(noctalia.nowMs()) .. ":" .. sequence,
     })
 end
 
-local function iconButton(key, glyph, tooltip, callback)
-    return ui.button({ key = key, glyph = glyph, tooltip = tooltip, variant = "ghost", onClick = callback })
-end
+local reports = makeReports(send, function() render() end)
 
-local function section(title, children, detail)
-    local heading = ui.label({ text = title, fontSize = 16, fontWeight = "bold", flexGrow = detail and 1 or 0 })
-    if detail then
-        heading = ui.row({ gap = 10, align = "center" }, {
-            heading,
-            ui.label({ text = detail, fontSize = 11, color = "on_surface_variant", textAlign = "right" }),
-        })
+local function switchTab(nextTab, report)
+    if tab == nextTab then return end
+    tab = nextTab
+    if tab == "diagnostics" then
+        reports.open(report)
+    else
+        reports.close()
     end
-    table.insert(children, 1, heading)
-    return ui.column({ gap = 8, padding = 12, radius = 10, fill = "surface_container" }, children)
+    render()
 end
 
-local function reading(key)
-    local data = (snapshot.readings or {})[key]
-    if data then
-        return data.value, data.error
+local function refresh()
+    lastControlsRequest = os.time()
+    send("refresh")
+end
+
+local function row(children)
+    return ui.row({ gap = 8, align = "center" }, children)
+end
+
+local function metric(title, value, color)
+    return row({
+        ui.label({ text = title, fontSize = 13, flexGrow = 1, maxLines = 0, color = "on_surface_variant" }),
+        ui.label({ text = value, fontSize = 14, fontWeight = "medium", color = color or "on_surface",
+            textAlign = "right", maxWidth = 230, maxLines = 0 }),
+    })
+end
+
+local function hint(text, error)
+    local color = if error then "error" else "on_surface_variant"
+    return row({ ui.glyph({ name = if error then "alert-triangle" else "info-circle", size = 16, color = color }),
+        ui.label({ text = text, color = color, flexGrow = 1, fontSize = 12, maxLines = 0 }) })
+end
+
+local function choice(text, selected, callback)
+    return ui.button({ text = text, tooltip = text, fontSize = 13, controlSize = "sm", flexGrow = 1,
+        glyph = if selected then "check" else nil, selected = selected, onClick = callback })
+end
+
+local modes = {
+    { "auto", "ui.auto", "Auto" }, { "ultra-low", "ui.ultra_low", "UltraLow" },
+    { "low", "ui.low", "Low" }, { "medium", "ui.medium", "Medium" }, { "high", "ui.high", "High" },
+    { "custom", "ui.custom", "Custom" },
+}
+local forces = { low = "ui.light", medium = "ui.medium", high = "ui.firm" }
+
+local function display(action, value)
+    if action == "button-level" then
+        for _, mode in ipairs(modes) do
+            if mode[1] == value then return tr(mode[2]) end
+        end
+    elseif action == "touchscreen" then return tr("ui." .. value)
+    elseif action == "click-force" then return tr(forces[value])
+    elseif action == "auto" then return tr("ui.auto")
+    elseif action == "fan-rpm" then return value .. " RPM"
+    elseif (action == "keyboard" or action == "haptic") and value == 0 then return tr("ui.off") end
+    return value .. "%"
+end
+
+local function feedback(body, slot)
+    local pending = snapshot.pending[slot]
+    local failed = snapshot.errors[slot]
+    if pending then
+        table.insert(body, caption(tr("ui.applying", { value = display(pending.action, pending.value) })))
+    elseif failed then
+        table.insert(body, row({
+            ui.label({ text = failed.error, fontSize = 12, color = "error", flexGrow = 1, maxLines = 0 }),
+            button(tr("ui.retry"), function() send(failed.action, failed.value, failed.fan) end, true, false, "refresh"),
+        }))
     end
-    return nil, tr("ui.waiting")
 end
 
-local render
-
-local function metricRow(title, value, color)
-    return ui.row({ gap = 8, align = "center", justify = "space_between" }, {
-        label(title), label(value, color),
-    })
+local function lastRequest(action)
+    local value = snapshot.requested[action]
+    return value ~= nil and tr("ui.last_request", { value = display(action, value) }) or nil
 end
 
-local function slider(key, min, max, initial, unit, commit, current)
-    local pending = pendingSliders[key]
-    local value = drafts[key] or (pending and pending.value) or math.clamp(initial, min, max)
-    return ui.row({ gap = 10, align = "center" }, {
-        ui.slider({
-            key = key, min = min, max = max, step = 1, value = value,
-            flexGrow = 1,
-            onChange = function(raw)
-                local nextValue = tonumber(raw)
-                if nextValue == nil or nextValue == value then
-                    return
-                end
-                drafts[key] = nextValue
+local function readError(body, data, name)
+    if data.last ~= nil then
+        table.insert(body, caption(tr("ui.stale", { time = hardware.timestamp(data.updatedAt) })))
+    end
+    if not snapshot.accessError then
+        table.insert(body, hint(tr("ui.read_error", { label = name, error = data.error }), true))
+    end
+end
+
+-- Only the drag is local. The service owns queued requests, including changes
+-- submitted while another write is being verified or the panel is closed.
+local function slider(body, action, title, low, current, fan, presets)
+    local slot = hardware.slot(action, fan)
+    local pending = snapshot.pending[slot]
+    local target = if pending and pending.action == action then pending.value else current
+    local value = drafts[slot] or target
+    local shown = if pending and current ~= nil and not drafts[slot] then current else value
+    table.insert(body, metric(title, if shown then display(action, shown) else "—"))
+    if presets then table.insert(body, row(presets)) end
+    table.insert(body, ui.slider({
+        key = slot .. "-slider", min = low, max = 100, step = 1,
+        value = math.clamp(value or low, low, 100), controlSize = "sm",
+        onChange = function(raw)
+            local nextValue = tonumber(raw)
+            if nextValue ~= nil and nextValue ~= value then
+                drafts[slot] = nextValue
                 render()
-            end,
-            onDragEnd = function()
-                local requested = drafts[key]
-                drafts[key] = nil
-                if requested ~= nil and requested ~= (pending and pending.value or current) then
-                    local nonce = commit(requested)
-                    pendingSliders[key] = { nonce = nonce, value = requested }
-                end
-                render()
-            end,
-        }),
-        ui.label({ text = if key == "keyboard" and value == 0 then tr("ui.off") else tostring(value) .. unit, minWidth = 44 }),
-    })
+            end
+        end,
+        onDragEnd = function()
+            local requested = drafts[slot]
+            drafts[slot] = nil
+            if requested ~= nil and requested ~= target then send(action, requested, fan) end
+            render()
+        end,
+    }))
 end
 
 local function battery()
-    local limit, err = reading("charge")
-    local power = reading("power")
-    local level = if power and power.battery then power.battery .. "%" else tr("ui.unavailable")
-    local body = {
-        ui.row({ gap = 12 }, {
-            ui.column({ gap = 3, flexGrow = 1 }, { caption(tr("ui.battery_level")), label(level) }),
-            ui.column({ gap = 3, flexGrow = 1 }, {
-                caption(tr("ui.charge_limit")), label(if limit ~= nil then limit .. "%" else tr("ui.unavailable")),
-            }),
-        }),
-    }
-    if limit ~= nil then
+    local charge, power = snapshot.readings.charge, snapshot.readings.power
+    local info = power.value or power.last
+    local ac = info and info.ac
+    local status = if ac == "connected" then tr("ui.ac_connected") elseif ac == "not connected" then tr("ui.ac_disconnected") else ac
+    local level = info and info.battery
+    local body = { row({
+        ui.label({ text = if level then level .. "%" else "—", fontSize = 21, fontWeight = "bold" }),
+        caption(tr("ui.battery_level")),
+        if level then ui.progress({ progress = level / 100, track = "outline_variant", height = 7, radius = 4, flexGrow = 1 })
+            else ui.spacer({ flexGrow = 1 }),
+        iconButton("battery-report", "activity", tr("ui.diagnostics"), function() switchTab("diagnostics", "smart_battery") end),
+    }) }
+    if not power.value then readError(body, power, tr("ui.battery_level")) end
+    if charge.value ~= nil then
         local presets = {}
+        local pending = snapshot.pending.charge
+        local target = drafts.charge or (pending and pending.value) or charge.value
         for _, value in ipairs({ 60, 80, 100 }) do
-            table.insert(presets, button(value .. "%", function()
-                if limit ~= value then
-                    drafts.charge = nil
-                    pendingSliders.charge = nil
-                    send("charge", value)
-                end
-            end, true, limit == value))
+            table.insert(presets, choice(value .. "%", target == value, function()
+                drafts.charge = nil
+                -- Even the last measured preset can reverse a write in flight.
+                send("charge", value)
+            end))
         end
-        table.insert(body, ui.row({ gap = 8 }, presets))
-        table.insert(body, slider("charge", 25, 100, limit, "%", function(value)
-            return send("charge", value)
-        end, limit))
-    else
-        table.insert(body, caption(tr("ui.read_error", { label = tr("ui.charge_limit"), error = err })))
+        table.insert(body, ui.separator({}))
+        slider(body, "charge", tr("ui.charge_limit"), 25, charge.value, nil, presets)
+        table.insert(body, row({ caption("25%"), ui.spacer({ flexGrow = 1 }), caption("100%") }))
+    elseif not charge.unsupported then
+        if charge.last then table.insert(body, metric(tr("ui.charge_limit"), charge.last .. "%")) end
+        readError(body, charge, tr("ui.charge_limit"))
     end
-    local ac = power and power.ac
-    local powerStatus = if ac == "connected" then tr("ui.ac_connected")
-        elseif ac == "not connected" then tr("ui.ac_disconnected") else ac
-    return section(tr("ui.battery_charging"), body, powerStatus)
+    feedback(body, "charge")
+    return section(tr("ui.battery_charging"), body, status, "battery")
 end
 
-local function temperatureControls(thermal)
-    local collapsedByDefault = noctalia.getConfig("collapse_temperatures") == true
-    local body = {}
-    if collapsedByDefault then
-        table.insert(body, button(tr(if showTemperatures then "ui.hide_temperatures" else "ui.show_temperatures"), function()
-            showTemperatures = not showTemperatures
-            render()
-        end, true, false, if showTemperatures then "chevron-up" else "chevron-down", "ghost"))
-    else
-        table.insert(body, label(tr("ui.temperatures")))
-    end
-    if not collapsedByDefault or showTemperatures then
-        for _, sensor in ipairs(thermal.sensors) do
-            table.insert(body, metricRow(sensorName(snapshot.model, sensor.name), sensor.temp .. " °C"))
+local function fanTargets(fans)
+    local names, ids = { tr("ui.all_fans") }, {}
+    local selected = 1
+    for _, fan in ipairs(fans) do
+        if fan.id ~= nil then
+            table.insert(names, fan.name)
+            ids[#names] = fan.id
+            if fanId == fan.id then selected = #names end
         end
     end
-    return ui.column({ gap = 6 }, body)
+    local function select(index)
+        if fanId ~= ids[index] then
+            drafts[hardware.slot("fan-duty", fanId)] = nil
+            fanId, rpmError, drafts.rpm = ids[index], nil, nil
+            render()
+        end
+    end
+    if #names == 1 then return nil end
+    if #fans > 2 then
+        return ui.select({ key = "fan-target", options = names, selectedIndex = selected - 1, controlSize = "sm",
+            onChange = function(index) select(tonumber(index) + 1) end })
+    end
+    local choices = {}
+    for i, name in ipairs(names) do
+        table.insert(choices, choice(name, i == selected, function() select(i) end))
+    end
+    return row(choices)
+end
+
+local function customFan(body, request, target)
+    local slot = hardware.slot("fan-duty", target)
+    local duty = request and request.action == "fan-duty" and request.value or nil
+    slider(body, "fan-duty", tr("ui.custom_duty"), 1, duty, target)
+    local function apply(text)
+        local rpm = tonumber(text)
+        if rpm and rpm >= 1 and rpm <= 65535 and rpm % 1 == 0 then
+            rpmError = nil
+            send("fan-rpm", rpm, target)
+        else
+            rpmError = tr("ui.rpm_error")
+        end
+        render()
+    end
+    table.insert(body, row({ label(tr("ui.target_rpm")), ui.input({
+        key = slot .. "-rpm", placeholder = "RPM", value = drafts.rpm or "", flexGrow = 1, controlSize = "sm",
+        onChange = function(text)
+            drafts.rpm = text
+            if rpmError then rpmError = nil; render() end
+        end,
+        onSubmit = apply,
+    }), button(tr("ui.apply"), function() apply(drafts.rpm or "") end) }))
+    if rpmError then table.insert(body, hint(rpmError, true)) end
+    table.insert(body, hint(tr("ui.manual_warning")))
 end
 
 local function fans()
-    local thermal, err = reading("thermal")
-    local auto = button(tr("ui.auto"), function() send("auto") end, true, snapshot.firmwareRequested, "automatic-gearbox")
+    local data = snapshot.readings.thermal
+    local thermal = data.value or data.last
     local body = {}
-    if not thermal then
-        table.insert(body, caption(tr("ui.read_error", { label = tr("ui.cooling"), error = err })))
-        table.insert(body, auto)
-        return section(tr("ui.cooling"), body)
+    local multiple = thermal and #thermal.fans > 1
+    local all = snapshot.requested["fan:all"]
+    local status = tr("ui.mode_unknown")
+    if all then
+        status = if all.action == "auto" then tr("ui.auto_requested") else tr("ui.last_request", { value = hardware.fanValue(all) })
     end
-
-    for _, fan in ipairs(thermal.fans) do
+    if not data.value then readError(body, data, tr("ui.cooling")) end
+    local hasTarget = false
+    for _, fan in ipairs(thermal and thermal.fans or {}) do
+        if fan.id == fanId then hasTarget = true end
         local speed = if fan.stalled then tr("ui.stalled") else fan.rpm .. " RPM"
-        table.insert(body, metricRow(fan.name, speed, if fan.stalled then "error" else nil))
-    end
-    if #thermal.sensors > 0 then
-        table.insert(body, temperatureControls(thermal))
-    end
-    local manual = snapshot.manual
-    if #thermal.fans > 0 then
-        if #thermal.fans > 1 then
-            local targets = {
-                button(tr("ui.all_fans"), function()
-                    fanId = nil
-                    drafts.duty = nil
-                    pendingSliders.duty = nil
-                    render()
-                end, true, fanId == nil),
-            }
-            for _, fan in ipairs(thermal.fans) do
-                if fan.id ~= nil then
-                    local id = fan.id
-                    table.insert(targets, button(fan.name, function()
-                        fanId = id
-                        drafts.duty = nil
-                        pendingSliders.duty = nil
-                        render()
-                    end, true, fanId == id))
-                end
+        table.insert(body, metric(fan.name, speed, if fan.stalled then "error" else nil))
+        if multiple and fan.id ~= nil then
+            local slot = hardware.slot("fan-duty", fan.id)
+            local last = snapshot.requested[slot]
+            if not all and last then
+                status = nil
+                table.insert(body, caption(tr("ui.last_request", { value = hardware.fanValue(last) })))
             end
-            table.insert(body, ui.row({ gap = 6 }, targets))
+            feedback(body, slot)
         end
-        local duty = if manual and manual.action == "fan-duty" and manual.fan == fanId then manual.value else nil
-        local function setDuty(value)
-            drafts.duty = nil
-            return send("fan-duty", value, fanId)
-        end
-        local presets = { auto }
-        for _, value in ipairs({ 40, 60, 80, 100 }) do
-            table.insert(presets, button(value .. "%", function()
-                pendingSliders.duty = nil
-                setDuty(value)
-            end, true, duty == value))
-        end
-        table.insert(body, ui.row({ gap = 8 }, presets))
-        local collapseCustom = noctalia.getConfig("collapse_custom_fan_controls") ~= false
-        if collapseCustom then
-            table.insert(body, button(tr(if showFanCustom then "ui.hide_custom_fan" else "ui.show_custom_fan"), function()
-                showFanCustom = not showFanCustom
-                drafts.duty = nil
-                render()
-            end, true, false, if showFanCustom then "chevron-up" else "chevron-down", "ghost"))
-        end
-        if not collapseCustom or showFanCustom then
-            table.insert(body, label(tr("ui.custom_duty")))
-            table.insert(body, slider("duty", 1, 100, duty or 70, "%", setDuty, duty))
-            table.insert(body, label(tr("ui.exact_rpm")))
-            table.insert(body, ui.input({
-                key = "rpm", placeholder = tr("ui.rpm_placeholder"), value = drafts.rpm or "",
-                onChange = function(value)
-                    drafts.rpm = value
-                end,
-                onSubmit = function(value)
-                    local rpm = tonumber(value)
-                    if rpm and rpm >= 1 and rpm <= 65535 and rpm % 1 == 0 then
-                        send("fan-rpm", rpm, fanId)
-                    else
-                        noctalia.notifyError("Framework Laptop", tr("ui.rpm_error"))
-                    end
-                end,
-            }))
-        end
-    else
-        table.insert(body, auto)
     end
-    return section(tr("ui.cooling"), body)
+    if fanId ~= nil and (not hasTarget or not multiple) then
+        fanId, drafts.rpm, rpmError = nil, nil, nil
+    end
+    local target = fanId
+    if multiple or not data.value or #thermal.fans == 0 then
+        table.insert(body, button(tr("ui.restore_auto"), function() send("auto") end, true, false, "automatic-gearbox"))
+    end
+    feedback(body, "fan:all")
+    if data.value and #thermal.fans > 0 then
+        if multiple then
+            local targets = fanTargets(thermal.fans)
+            if targets then table.insert(body, targets) end
+        end
+        local slot = hardware.slot("fan-duty", target)
+        local request = snapshot.pending[slot] or snapshot.requested[slot]
+        local presets = {}
+        if not multiple or target ~= nil then
+            table.insert(presets, choice(tr("ui.auto"), request ~= nil and request.action == "auto", function()
+                send("auto", nil, target)
+            end))
+        end
+        for _, value in ipairs({ 40, 60, 80, 100 }) do
+            local selected = request ~= nil and request.action == "fan-duty" and request.value == value
+            table.insert(presets, choice(value .. "%", selected, function() send("fan-duty", value, target) end))
+        end
+        table.insert(body, row(presets))
+        table.insert(body, button(tr(if showFanCustom then "ui.hide_custom_fan" else "ui.custom_speed"), function()
+            showFanCustom = not showFanCustom
+            render()
+        end, true, false, if showFanCustom then "chevron-up" else "chevron-down", "ghost"))
+        if showFanCustom then customFan(body, request, target) end
+    end
+    if thermal and #thermal.sensors > 0 then
+        local cpu = hardware.cpu(thermal)
+        local text = tr("ui.temperatures")
+        if cpu and not showTemperatures then text ..= " · CPU " .. cpu.temp .. " °C" end
+        table.insert(body, ui.separator({}))
+        table.insert(body, button(text, function()
+            showTemperatures = not showTemperatures
+            render()
+        end, true, false, if showTemperatures then "chevron-up" else "chevron-down", "ghost"))
+        if showTemperatures then
+            for _, sensor in ipairs(thermal.sensors) do
+                table.insert(body, metric(sensorName(snapshot.model, sensor.name), sensor.temp .. " °C"))
+            end
+        end
+    end
+    return section(tr("ui.cooling"), body, status, "propeller")
 end
 
 local function lighting()
-    local keyboard, keyboardError = reading("keyboard")
-    local powerButton, buttonError = reading("button")
+    local keyboard, led = snapshot.readings.keyboard, snapshot.readings.button
     local body = {}
-    if keyboard ~= nil then
-        table.insert(body, label(tr("ui.keyboard")))
-        table.insert(body, slider("keyboard", 0, 100, keyboard, "%", function(value)
-            return send("keyboard", value)
-        end, keyboard))
-    else
-        table.insert(body, caption(tr("ui.read_error", { label = tr("ui.keyboard"), error = keyboardError })))
-    end
-    if powerButton then
-        local modes = {
-            { "auto", "ui.auto", "Auto" }, { "ultra-low", "ui.ultra_low", "UltraLow" },
-            { "low", "ui.low", "Low" }, { "medium", "ui.medium", "Medium" }, { "high", "ui.high", "High" },
-            { "custom", "ui.custom", "Custom" },
-        }
-        local options, current = {}, nil
-        for index, mode in ipairs(modes) do
-            options[index] = tr(mode[2])
-            if powerButton.level == mode[3] then
-                current = index
-            end
+    if keyboard and not keyboard.unsupported then
+        if keyboard.value then
+            slider(body, "keyboard", tr("ui.keyboard"), 0, keyboard.value)
+        else
+            if keyboard.last then table.insert(body, metric(tr("ui.keyboard"), display("keyboard", keyboard.last))) end
+            readError(body, keyboard, tr("ui.keyboard"))
         end
-        table.insert(body, metricRow(tr("ui.power_led"), powerButton.value .. "%", "on_surface_variant"))
-        local custom = if pendingLedMode then false else editLedCustom or powerButton.level == "Custom"
-        table.insert(body, ui.select({
-            key = "led-mode", options = options, placeholder = tr("ui.choose_led"),
-            selectedIndex = if custom then #modes - 1 elseif pendingLedMode then pendingLedMode.index
-                elseif current then current - 1 else nil,
-            onChange = function(index)
-                local choice = tonumber(index)
-                local mode = choice and modes[choice + 1]
-                if not mode then return end
-                drafts.button = nil
-                pendingSliders.button = nil
-                editLedCustom = mode[1] == "custom"
-                if editLedCustom then
-                    pendingLedMode = nil
-                elseif pendingLedMode or powerButton.level ~= mode[3] then
-                    pendingLedMode = { index = choice, nonce = send("button-level", mode[1]) }
+        feedback(body, "keyboard")
+    end
+    if led and not led.unsupported then
+        if #body > 0 then table.insert(body, ui.separator({})) end
+        local power = led.value
+        if power then
+            local pending = snapshot.pending.button
+            local preset = pending and pending.action == "button-level" and pending.value
+            local custom = power.level and not preset and (editLedCustom or power.level == "Custom")
+            local options, selected = {}, nil
+            for index, mode in ipairs(modes) do
+                if mode[1] ~= "custom" or power.level then
+                    table.insert(options, tr(mode[2]))
+                    if (preset and preset == mode[1]) or (not preset and power.level == mode[3]) then selected = index - 1 end
                 end
-                render()
-            end,
-        }))
-        if custom then
-            table.insert(body, slider("button", 0, 100, powerButton.value, "%", function(value)
-                return send("button", value)
-            end, if powerButton.level == "Custom" then powerButton.value else nil))
+            end
+            table.insert(body, metric(tr("ui.power_led"), power.value .. "%"))
+            table.insert(body, ui.select({
+                key = "led-mode", options = options, placeholder = tr("ui.choose_led"), controlSize = "sm",
+                selectedIndex = if custom then #options - 1 else selected,
+                onChange = function(index)
+                    local mode = modes[tonumber(index) + 1]
+                    editLedCustom = mode[1] == "custom"
+                    drafts.button = nil
+                    if not editLedCustom then send("button-level", mode[1]) end
+                    render()
+                end,
+            }))
+            if custom then
+                slider(body, "button", tr("ui.custom"), 0, power.value)
+            elseif not power.level and lastRequest("button-level") then
+                table.insert(body, caption(lastRequest("button-level")))
+            end
+        else
+            if led.last then table.insert(body, metric(tr("ui.power_led"), led.last.value .. "%")) end
+            readError(body, led, tr("ui.power_led"))
         end
-    else
-        table.insert(body, caption(tr("ui.read_error", { label = tr("ui.power_led"), error = buttonError })))
+        feedback(body, "button")
     end
-    return section(tr("ui.lighting"), body)
+    if #body > 0 then return section(tr("ui.lighting"), body, nil, "bulb") end
 end
 
 local function touchscreen()
-    local controls = { ui.label({ text = tr("ui.touchscreen"), fontSize = 16, fontWeight = "bold", flexGrow = 1 }) }
-    for _, value in ipairs({ "on", "off" }) do
-        table.insert(controls, button(tr("ui." .. value), function()
-            send("touchscreen", value)
-        end, true, snapshot.touchscreen == value))
+    local body = {}
+    if snapshot.touchscreen then
+        local choices = {}
+        for _, value in ipairs({ "on", "off" }) do
+            table.insert(choices, choice(tr("ui." .. value), snapshot.touchscreen == value, function()
+                send("touchscreen", value)
+            end))
+        end
+        table.insert(body, row(choices))
+        if snapshot.touchscreen == "unknown" then
+            local last = lastRequest("touchscreen")
+            if last then table.insert(body, caption(last)) end
+            table.insert(body, hint(tr("ui.write_only")))
+        end
+        local default = noctalia.getConfig("touchscreen_default") or "unchanged"
+        local key = if default == "off" or default == "on" then "ui." .. default else "settings.touchscreen_" .. default
+        table.insert(body, metric(tr("settings.touchscreen_default"), tr(key)))
+    else
+        table.insert(body, hint(tr("ui.disconnected")))
     end
-    return ui.row({ gap = 8, align = "center", padding = 12, radius = 10, fill = "surface_container" }, controls)
+    if snapshot.touchscreenError then table.insert(body, hint(snapshot.touchscreenError, true)) end
+    feedback(body, "touchscreen")
+    return section(tr("ui.touchscreen"), body, nil, "hand-finger")
 end
 
 local function touchpad()
-    local forceLabels = { low = "ui.light", medium = "ui.medium", high = "ui.firm" }
-    local intensities, forces = {}, {}
-    local function intensityLabel(value)
-        return if value == 0 then tr("ui.off") else value .. "%"
-    end
-    for _, value in ipairs({ 0, 25, 50, 75, 100 }) do
-        table.insert(intensities, button(intensityLabel(value), function() send("haptic", value) end))
-    end
-    for _, force in ipairs({ "low", "medium", "high" }) do
-        table.insert(forces, button(tr(forceLabels[force]), function() send("click-force", force) end))
-    end
-    local body = {
-        metricRow(tr("ui.click_force"), tr("ui.default", { value = tr("ui.medium") }), "on_surface_variant"),
-        ui.row({ gap = 6 }, forces),
-        metricRow(tr("ui.feedback"), tr("ui.default", { value = "50%" }), "on_surface_variant"),
-        ui.row({ gap = 6 }, intensities),
-    }
-    return section(tr("ui.touchpad"), body)
-end
-
-local function rawReport(result)
-    local lines = {}
-    -- Each line can wrap independently, and blank lines preserve the report's sections.
-    for line in (result.text:gsub("\r\n", "\n") .. "\n"):gmatch("(.-)\n") do
-        if line == "" then
-            table.insert(lines, ui.spacer({ height = 6 }))
-        else
-            table.insert(lines, label(line, if result.failed then "error" else nil))
-        end
-    end
-    return { ui.column({ gap = 3, padding = 12, radius = 10, fill = "surface_container" }, lines) }
-end
-
-local function summaryCard(card, title)
     local body = {}
-    if card.columns then
-        local columns = {}
-        for _, metric in ipairs(card.columns) do
-            table.insert(columns, ui.column({ gap = 3, flexGrow = 1 }, {
-                caption(metric[1]),
-                ui.label({ text = metric[2], fontSize = 14, fontWeight = "medium" }),
-            }))
+    local function group(action, name, values, default)
+        local detail = lastRequest(action) or tr("ui.default", { value = display(action, default) })
+        table.insert(body, metric(tr(name), detail))
+        local choices = {}
+        for _, value in ipairs(values) do
+            table.insert(choices, choice(display(action, value), snapshot.requested[action] == value, function()
+                send(action, value)
+            end))
         end
-        body = { ui.row({ gap = 10, align = "start" }, columns) }
-        for _, note in ipairs(card.notes or {}) do
-            table.insert(body, label(note.text, if note.issue then "error" else "on_surface_variant"))
-        end
+        table.insert(body, row(choices))
+        feedback(body, action)
+    end
+    group("click-force", "ui.click_force", { "low", "medium", "high" }, "medium")
+    group("haptic", "ui.feedback", { 0, 25, 50, 75, 100 }, 50)
+    table.insert(body, hint(tr("ui.write_only")))
+    return section(tr("ui.touchpad"), body, nil, "mouse")
+end
+
+local function controls()
+    local body = {}
+    if not snapshot.readingsUpdatedAt then
+        table.insert(body, caption(tr("ui.reading")))
     else
-        for _, metric in ipairs(card.rows) do
-            table.insert(body, ui.row({ gap = 10, align = "center", justify = "space_between" }, {
-                caption(metric[1]),
-                ui.label({ text = metric[2], fontSize = 13, maxLines = 3, maxWidth = 270, textAlign = "right" }),
-            }))
+        if snapshot.accessError then
+            local details = #snapshot.accessError > 140 or snapshot.accessError:find("\n", 1, true)
+            local errorBody = {
+                hint(if details and not showDetails then tr("settings.access_description") else snapshot.accessError, true),
+                row({ button(tr("ui.settings"), function() noctalia.openSettings() end, true, false, "settings"),
+                    button(tr("ui.retry"), refresh, not snapshot.refreshing, false, "refresh"),
+                    if details then button(tr("ui.details"), function() showDetails = not showDetails; render() end, true, showDetails) else nil }),
+            }
+            table.insert(body, section(tr("ui.access"), errorBody))
         end
-    end
-    return section(title, body, if title ~= card.title then card.title else nil)
-end
-
-local function reportSummary(key, result)
-    if result.failed then
-        return { section(tr("ui.report_unavailable"), { label(result.text:gsub("^%[ERROR%]%s*", ""), "error") }) }
-    end
-    local summary = {}
-    for _, card in ipairs(summarizeDiagnostic(key, result.text)) do
-        local title = if key == "thresholds" then sensorName(snapshot.model, card.title) else card.title
-        table.insert(summary, summaryCard(card, title))
-    end
-    if #summary == 0 then
-        local empty = {
-            expansion_display = "ui.no_display_card",
-            expansion_audio = "ui.no_audio_card",
-            expansion_gpu = "ui.no_expansion_gpu",
-            stylus = "ui.no_stylus",
-        }
-        local message = tr("ui.no_summary")
-        if result.empty then
-            message = tr(empty[key] or "ui.no_report_data")
-        elseif not result.text:find("\n", 1, true) then
-            message = result.text
+        local readings = snapshot.readings
+        if readings.charge and (not snapshot.accessError or readings.charge.last or readings.power.last) then
+            table.insert(body, battery())
         end
-        table.insert(summary, section(tr("ui.report_overview"), { caption(message) }))
+        table.insert(body, fans())
+        local lights = lighting()
+        if lights then table.insert(body, lights) end
+        if snapshot.touchscreen or snapshot.touchscreenDisconnected then table.insert(body, touchscreen()) end
+        if snapshot.hapticTouchpad then table.insert(body, touchpad()) end
     end
-    return summary
-end
-
-local function diagnosticsView()
-    local key = diagnostics[selectedReport]
-    local reportOptions = {}
-    for index, report in ipairs(diagnostics) do
-        reportOptions[index] = tr("report." .. report)
-    end
-    local result = snapshot.diagnostic
-    local detail = { caption(tr("ui.reading")) }
-    local current = result and result.key == key
-    local ready = current and result.text ~= nil
-    if ready then
-        detail = if showRaw then rawReport(result) else reportSummary(key, result)
-        if result.note then
-            table.insert(detail, 1, caption(result.note))
-        end
-    end
-
-    return ui.column({ key = "diagnostics", flexGrow = 1, gap = 10 }, {
-        ui.row({ gap = 8, align = "center" }, {
-            ui.select({
-                options = reportOptions, selectedIndex = selectedReport - 1, flexGrow = 1,
-                onChange = function(index)
-                    local choice = tonumber(index)
-                    if choice and diagnostics[choice + 1] and choice + 1 ~= selectedReport then
-                        selectedReport = choice + 1
-                        showRaw = false
-                        render()
-                        requestDiagnostic(false)
-                    end
-                end,
-            }),
-            ui.button({
-                key = "report-format", text = tr(if showRaw then "ui.summary" else "ui.raw"),
-                glyph = if showRaw then "list-details" else "code",
-                enabled = ready == true,
-                onClick = function()
-                    showRaw = not showRaw
-                    render()
-                end,
-            }),
-            iconButton("report-refresh", "refresh", tr(if current and result.loading then "ui.refreshing_report" else "ui.refresh_report"),
-                function()
-                    if not (current and result.loading) then
-                        requestDiagnostic(false)
-                    end
-                end),
-        }),
-        ui.scroll({
-            key = "report-" .. key .. (if showRaw then "-raw" else ""), flexGrow = 1, gap = 8,
-        }, detail),
-    })
+    return ui.scroll({ key = "controls", flexGrow = 1, gap = 10 }, body)
 end
 
 render = function()
-    local content = {
-        ui.row({ gap = 8, align = "center" }, {
-            ui.glyph({ name = "device-laptop", size = 24, color = "primary" }),
-            ui.label({ text = "Framework Laptop", fontSize = 18, fontWeight = "bold", flexGrow = 1 }),
-            iconButton("close", "x", tr("ui.close"), function() panel.close() end),
-        }),
-        ui.row({ gap = 8 }, {
-            button(tr("ui.controls"), function() tab = "controls"; render() end, true, tab == "controls", "adjustments-horizontal"),
-            button(tr("ui.diagnostics"), function()
-                if tab ~= "diagnostics" then
-                    tab = "diagnostics"
-                    render()
-                    requestDiagnostic(false)
-                end
-            end, true, tab == "diagnostics", "activity"),
-            ui.spacer({ flexGrow = 1 }),
-            if tab == "controls" then iconButton("controls-refresh", "refresh", tr("ui.refresh_readings"), function()
-                send("refresh")
-            end) else nil,
-        }),
+    if not panelOpen then return end
+    local desktop = hardware.isDesktop(snapshot.model)
+    local tabs = {
+        button(tr("ui.controls"), function() switchTab("controls") end, true, tab == "controls", "adjustments-horizontal"),
+        button(tr("ui.diagnostics"), function() switchTab("diagnostics") end, true, tab == "diagnostics", "activity"),
+        ui.spacer({ flexGrow = 1 }),
     }
     if tab == "controls" then
-        local body = { battery() }
-        if snapshot.touchscreen then
-            table.insert(body, touchscreen())
-        end
-        table.insert(body, fans())
-        table.insert(body, lighting())
-        if snapshot.hapticTouchpad then
-            table.insert(body, touchpad())
-        end
-        table.insert(content, ui.scroll({ key = "controls", flexGrow = 1, gap = 10 }, body))
-    else
-        table.insert(content, diagnosticsView())
+        if snapshot.refreshing then table.insert(tabs, caption(tr("ui.refreshing"))) end
+        table.insert(tabs, iconButton("controls-refresh", "refresh", tr("ui.refresh_readings"), refresh, not snapshot.refreshing))
     end
-    panel.render(ui.column({ flexGrow = 1, gap = 10 }, content))
+    panel.render(ui.column({ flexGrow = 1, gap = 10 }, {
+        row({ ui.glyph({ name = if desktop then "device-desktop" else "device-laptop", size = 24, color = "primary" }),
+            ui.label({ text = if desktop then "Framework Desktop" else "Framework Laptop", fontSize = 18, fontWeight = "bold", flexGrow = 1 }),
+            iconButton("close", "x", tr("ui.close"), function() panel.close() end) }),
+        row(tabs), if tab == "controls" then controls() else reports.view(snapshot),
+    }))
 end
 
 noctalia.state.watch("snapshot", function(value)
     snapshot = value or {}
-    local completed = snapshot.completedControls or {}
-    for key, pending in pairs(pendingSliders) do
-        local action = if key == "duty" then "fan-duty" else key
-        if completed[action] == pending.nonce then
-            pendingSliders[key] = nil
-        end
-    end
-    if pendingLedMode and completed["button-level"] == pendingLedMode.nonce then
-        pendingLedMode = nil
-    end
-    if panelOpen then
-        render()
-    end
+    render()
 end)
+
+local function resetSections()
+    showTemperatures = noctalia.getConfig("collapse_temperatures") == false
+    showFanCustom = noctalia.getConfig("collapse_custom_fan_controls") == false
+end
 
 function onOpen(context)
     panelOpen = true
-    if context == "diagnostics" then
-        tab = "diagnostics"
-    end
+    if context == "diagnostics" or context == "controls" then tab = context end
     drafts = {}
-    pendingSliders = {}
-    pendingLedMode = nil
-    fanId = nil
-    showFanCustom = false
-    showTemperatures = false
-    editLedCustom = false
+    fanId, rpmError, editLedCustom, showDetails = nil, nil, false, false
+    resetSections()
+    if tab == "diagnostics" then reports.open() else refresh() end
     render()
-    if tab == "diagnostics" then
-        requestDiagnostic(false)
-    else
-        send("refresh")
-    end
 end
 
 function onConfigChanged()
-    showFanCustom = false
-    showTemperatures = false
+    resetSections()
     render()
 end
 
 function onClose()
     panelOpen = false
+    if tab == "diagnostics" then reports.close() end
 end
 
 function update()
-    if not panelOpen then
-        return
-    end
+    if not panelOpen then return end
     local interval = noctalia.getConfig("diagnostic_refresh_interval") or 2
-    if tab == "controls" then
-        local lastRefresh = math.max(lastControlsRequest, snapshot.readingsUpdatedAt or 0)
-        if os.time() >= lastRefresh + interval then
-            lastControlsRequest = os.time()
-            send("refresh-auto")
-        end
-        return
-    end
-    local lastRefresh = lastDiagnosticRequest
-    local result = snapshot.diagnostic
-    local key = diagnostics[selectedReport]
-    if key == "stylus" then
-        return
-    end
-    if result and result.key == key then
-        lastRefresh = math.max(lastRefresh, result.updatedAt or 0)
-    end
-    if os.time() >= lastRefresh + interval then
-        requestDiagnostic(true)
+    if tab == "diagnostics" then
+        reports.update(snapshot, interval)
+    elseif os.time() >= math.max(lastControlsRequest, snapshot.readingsUpdatedAt or 0) + interval then
+        lastControlsRequest = os.time()
+        send("refresh-auto")
     end
 end
 

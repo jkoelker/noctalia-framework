@@ -1,21 +1,57 @@
 --!nonstrict
 
+local function field(line)
+    local key, value = line:match("^%s*(.-)%s*:%s*(.-)%s*$")
+    if key and value ~= "" then
+        -- The tool pads some labels internally, e.g. "Left  (23)".
+        return (key:gsub("%s+", " ")), value
+    end
+end
+
 local function fields(text)
-    local values = {}
+    local values, flags = {}
     for line in text:gmatch("[^\r\n]+") do
-        local key, value = line:match("^%s*(.-)%s*:%s*(.-)%s*$")
-        if key and value ~= "" and values[key] == nil then
+        local key, value = field(line)
+        if key and values[key] == nil then
             values[key] = value
+        elseif flags and line:match("^    %S") then
+            -- --sysinfo decodes each set bit on its own indented line.
+            values[flags] ..= "\n" .. line:sub(5)
+            continue
         end
+        flags = if key == "Flags" or key == "Reset Flags" then key else nil
     end
     return values
 end
 
+local function spacedUnits(value)
+    return value and (value:gsub("(%d)(%a)", "%1 %2"))
+end
+
+local function degreesC(value)
+    return value and (value:gsub("(%d)%s*C$", "%1 °C"))
+end
+
+local states = {
+    ["true"] = "detail.Yes", ["false"] = "detail.No",
+    on = "ui.on", off = "ui.off",
+    ["Cut off"] = "detail.Enabled", ["Not cut off"] = "detail.Disabled",
+}
+
 local function addRow(rows, title, value)
     if value and value ~= "" then
-        local display = if value == "true" then noctalia.tr("detail.Yes")
-            elseif value == "false" then noctalia.tr("detail.No") else value
-        table.insert(rows, { noctalia.tr("detail." .. title), display })
+        if states[value] then
+            value = noctalia.tr(states[value])
+        elseif title == "Charger Voltage" or title == "Charger Current" or title == "Input current" then
+            value = spacedUnits(value)
+        elseif title == "GPU Temperature" then
+            value = degreesC(value)
+        elseif title == "Lid Angle" then
+            value = value:gsub(" Deg$", "°")
+        elseif title == "Times opened" or title == "Opened while powered off" then
+            value = value:gsub(" times$", "")
+        end
+        table.insert(rows, { noctalia.tr("detail." .. title), value })
     end
 end
 
@@ -45,19 +81,17 @@ end
 
 -- Keep repeated device headings separate so multiple cards never merge.
 local function blocks(text, matchesHeading, onBlock)
-    local title, lines
-    for line in text:gmatch("[^\r\n]+") do
+    local title, start
+    for offset, line, after in text:gmatch("()([^\r\n]+)()") do
         if matchesHeading(line) then
             if title then
-                onBlock(title, fields(table.concat(lines, "\n")))
+                onBlock(title, text:sub(start, offset - 1))
             end
-            title, lines = line:gsub(":$", ""), {}
-        elseif lines then
-            table.insert(lines, line)
+            title, start = line:gsub(":$", ""), after
         end
     end
     if title then
-        onBlock(title, fields(table.concat(lines, "\n")))
+        onBlock(title, text:sub(start))
     end
 end
 
@@ -66,10 +100,6 @@ local batteryHealthLabels = {
     ["GOOD (with notes)"] = "Good (with notes)",
     ["NEEDS ATTENTION"] = "Needs attention",
 }
-
-local function spacedUnits(value)
-    return value and (value:gsub("(%d)(%a)", "%1 %2"))
-end
 
 local function batteryCards(cards, values, name, notes)
     local charge, remaining, full, chargeUnit =
@@ -100,7 +130,7 @@ local function batteryCards(cards, values, name, notes)
 
     local readings = {}
     local current = (values.Current or ""):match("^(.-)%s*%(") or values.Current
-    addRow(readings, "Temperature", values.Temperature and (values.Temperature:gsub("(%d)%s*C$", "%1 °C")))
+    addRow(readings, "Temperature", degreesC(values.Temperature))
     addRow(readings, "Pack voltage", spacedUnits(values.Voltage))
     addRow(readings, "Current", spacedUnits(current))
     addRow(readings, "Cell spread", spacedUnits((values["Current cell balance"] or ""):match("^(.-)%s+spread$")))
@@ -118,8 +148,8 @@ end
 
 local function battery(text, cards)
     if text:match("^[%w_.%-]+[\r\n]") then
-        blocks(text, function(line) return line:match("^[%w_.%-]+$") end, function(title, values)
-            batteryCards(cards, values, title)
+        blocks(text, function(line) return line:match("^[%w_.%-]+$") end, function(title, block)
+            batteryCards(cards, fields(block), title)
         end)
         return
     end
@@ -156,13 +186,18 @@ local function thermal(text, cards)
 end
 
 local function usb(text, cards)
-    blocks(text, function(line) return line:match("^USB%-C Port %d+.*:$") end, function(title, values)
+    blocks(text, function(line) return line:match("^USB%-C Port %d+.*:$") end, function(title, block)
+        local values = fields(block)
         local role = values.Role or values["Power Role"]
-        local disconnected = role == "Disconnected" or values["PD Contract"] == "No"
+        local noContract = values["PD Contract"] == "No"
         local rows = {}
-        if disconnected then
-            addRow(rows, "Status", if role == "Disconnected" then role else noctalia.tr("detail.No PD contract"))
-        else
+        if role == "Disconnected" then
+            addRow(rows, "Status", role)
+        elseif noContract then
+            addRow(rows, "Status", noctalia.tr("detail.No PD contract"))
+        end
+        -- Low-power devices can negotiate 5 V without a PD contract.
+        if role ~= "Disconnected" and (not noContract or values.Negotiated) then
             addRow(rows, "Power role", role)
             addRow(rows, "Charging type", values["Charging Type"])
             addRow(rows, "Negotiated", values.Negotiated)
@@ -180,20 +215,54 @@ local firmwareFields = {
     ["Mainboard Hardware"] = { { "Model", "Type" }, "Revision" },
     ["UEFI BIOS"] = { "Version", "Release Date" },
     ["EC Firmware"] = { "Build version", "Current image", "RO Version", "RW Version" },
-    ["PD Controllers"] = { "Left (01)", "Right (01)", "Left (23)", "Right (23)", "Left", "Right" },
     ["Intel Retimers"] = { "Left", "Right" },
 }
+
+local deviceFields = {
+    "Model Number", "Firmware Version", "Version", "Active Firmware", "Inactive Firmware", "Operating Mode",
+    { "GPU", "Name" }, "VBIOS Version", { "GPU", "dGPU" },
+}
+
+local function pdLabel(name)
+    if name == "Version" or name == "Left" or name == "Right" or name == "Left (01)" or name == "Left (23)"
+        or name == "Right (01)" or name == "Right (23)" then
+        return noctalia.tr("detail." .. name)
+    end
+    return name
+end
+
+-- A PD controller can have a single version or separate Main / Backup
+-- images. Preserve the tool's identifiers and order, including numbered PDs.
+local function pdControllers(cards, block)
+    local rows, controller = {}
+    for line in block:gmatch("[^\r\n]+") do
+        local name, value = field(line)
+        if not name then
+            controller = pdLabel(line:match("^%s*(.-)%s*$"):gsub("%s+", " "))
+        elseif name == "Main" or name == "Backup" then
+            table.insert(rows, { if controller then controller .. " · " .. name else name, value })
+        else
+            table.insert(rows, { pdLabel(name), value })
+        end
+    end
+    addCard(cards, noctalia.tr("detail.PD Controllers"), rows)
+end
 
 local function firmware(text, cards)
     blocks(text, function(line)
         -- Component headings start at column one; their fields are indented.
-        return line:match("^%S") and (not line:find(":", 1, true) or line:match("^NVMe Device:"))
-    end, function(title, values)
-        local names = firmwareFields[title]
-            or { "Model Number", "Firmware Version", "Version", "Active Firmware", "Inactive Firmware", "Operating Mode" }
-        cardFromFields(cards, if firmwareFields[title] then noctalia.tr("detail." .. title) else title, values, names)
+        return line:match("^%S") and (not line:find(":", 1, true) or line:match("^%S+ Device:"))
+    end, function(title, block)
+        if title == "PD Controllers" then
+            pdControllers(cards, block)
+        else
+            local names = firmwareFields[title]
+            cardFromFields(cards, if names then noctalia.tr("detail." .. title) else title, fields(block), names or deviceFields)
+        end
     end)
-    cardFromFields(cards, noctalia.tr("detail.Tool"), fields(text), { "Tool Version" })
+    local tool = {}
+    addRow(tool, "Tool Version", text:match("Tool Version:%s*([^\r\n]+)"))
+    addCard(cards, noctalia.tr("detail.Tool"), tool)
 end
 
 local featured = {
@@ -248,7 +317,7 @@ local simpleReports = {
     } },
     bay = { "Expansion bay", {
         "Board", "Vendor", { "Link configuration", "Config" }, "Enabled", "No fault",
-        { "Door closed", "Door  closed" }, "HW Version",
+        "Door closed", "HW Version",
     } },
     expansion_gpu = { "Expansion GPU", {
         { "GPU", "Name" }, "Architecture", "VBIOS Version", "GPU Temperature", { "Power draw", "Current Usage" },
@@ -258,8 +327,8 @@ local simpleReports = {
 }
 
 local function expansionCards(text, cards)
-    blocks(text, function(line) return line:match("^[^%s].- Expansion Card%s*$") end, function(title, values)
-        cardFromFields(cards, title, values, {
+    blocks(text, function(line) return line:match("^[^%s].- Expansion Card%s*$") end, function(title, block)
+        cardFromFields(cards, title, fields(block), {
             "Active Firmware", "Inactive Firmware", "Firmware Version", "Operating Mode",
         })
     end)
