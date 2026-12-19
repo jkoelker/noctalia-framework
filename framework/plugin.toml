@@ -107,7 +107,7 @@ open_near_click = true
   key = "collapse_temperatures"
   type = "bool"
   label_key = "settings.collapse_temperatures"
-  default = false
+  default = true
 
   [[panel.setting]]
   key = "collapse_custom_fan_controls"

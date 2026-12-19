@@ -19,6 +19,28 @@ noctalia msg panel-open jkoelker/framework:panel
 ```
 
 For a bar shortcut, select **Framework Laptop** in the widget picker.
+Left-click it to toggle the panel or right-click to refresh. The bar shows
+the fastest measured fan and the charge limit, not the current battery
+level. Hover for individual readings and the last update time.
+
+## Controls and diagnostics
+
+- **Cooling:** On a Laptop 16, select **All fans**, **Left Fan** or
+  **Right Fan**. With three or more reported fans, use the target menu.
+  **Auto** restores firmware control for the selected fan; **Restore
+  automatic control · all fans** resets every fan. Use `framework_tool`
+  0.6.7 or newer for indexed Auto. RPM is measured; the last requested
+  setting is not a reading of the firmware's current mode.
+- **Lighting:** The Laptop 16's USB keyboard isn't controlled by the EC.
+  Laptop 12 keyboard lighting requires the backlit second-generation
+  input deck. Older power-button firmware reports brightness but not
+  the selected preset and doesn't support custom percentages.
+- **Diagnostics:** Use the dropdown to switch between reports for your
+  model. Switch to **Raw output** to copy the report. Pause to inspect
+  a snapshot. Stylus battery requires a manual refresh. The Laptop 16
+  expansion GPU report uses NVIDIA's driver; it cannot report AMD GPUs.
+- **Framework Desktop:** Cooling uses the reported fan channels.
+  Laptop battery, lighting and input controls are omitted.
 
 ## Hardware access
 
@@ -47,9 +69,11 @@ pkexec --disable-internal-agent /usr/bin/framework_tool --thermal
 
 ## Haptic touchpad
 
-The Laptop 13 Pro shows haptic controls by default. For a compatible
-touchpad on another model, turn on **Force enable haptic touchpad controls**
-in the plugin settings.
+The Laptop 13 Pro and systems with its detected haptic touchpad show
+haptic controls by default. For another compatible touchpad, turn on
+**Force enable haptic touchpad controls** in the plugin settings. The
+touchpad does not report its settings; the panel shows the last successful
+request for each control, or the factory default before the first change.
 
 ## Touchscreen
 

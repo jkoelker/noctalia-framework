@@ -1,13 +1,21 @@
 --!nonstrict
 
+local hardware = require("./hardware.luau")
 local model = noctalia.string.trim(noctalia.readFile("/sys/class/dmi/id/product_name") or "")
+local desktop = hardware.isDesktop(model)
+local laptop12 = model:match("^Laptop 12") ~= nil
+local laptop16 = model:match("^Laptop 16") ~= nil
 local tr = noctalia.tr
+
+-- An upgraded 13 can still have the original mainboard's product name.
+local haptic = model:match("^Laptop 13 Pro") ~= nil
+    or (noctalia.readFile("/proc/bus/input/devices") or ""):find("093A:1343 Touchpad", 1, true) ~= nil
 local function hapticTouchpadEnabled()
-    return model:match("^Laptop 13 Pro") ~= nil or noctalia.getConfig("force_haptic_touchpad") == true
+    return haptic or noctalia.getConfig("force_haptic_touchpad") == true
 end
 
 local state = {
-    readings = {}, completedControls = {},
+    readings = {}, pending = {}, errors = {}, requested = {},
     model = model,
     hapticTouchpad = hapticTouchpadEnabled(),
 }
@@ -17,7 +25,7 @@ local pendingDiagnostic
 local busy = false
 local activeControl
 local pendingControls = {}
-local handle
+local dispatch
 local polkitPolicy = "/usr/share/polkit-1/actions/io.github.jkoelker.noctalia-framework.policy"
 
 local function polkitAvailable()
@@ -88,7 +96,7 @@ local function run(args, callback, driver, access, path)
         end
     end
     if not path then
-        callback(nil, tr("error.start"))
+        callback(nil, tr("ui.no_tool"))
         return
     end
     local argv = command(driver, access, path, args)
@@ -118,6 +126,15 @@ local function run(args, callback, driver, access, path)
             callback(nil, tr("error.timeout"))
         elseif access == "polkit" and (result.exitCode == 126 or result.exitCode == 127) then
             callback(nil, if err ~= "" then err else tr("error.polkit_denied"), true)
+        elseif args[1] == "--power" and result.exitCode == 1 and out:find("AC is:", 1, true) then
+            -- A missing battery sets exit status 1 even with a valid AC report.
+            callback(out)
+        elseif detail and ((args[1] == "--audio-card-info" and detail:find("No Framework Audio Cards detected", 1, true))
+            or (args[1] == "--nvidia" and detail:find("Nvidia, device not found", 1, true))) then
+            callback("")
+        elseif args[1] == "--versions" and detail and result.exitCode == 0 and out:find("Firmware", 1, true) then
+            -- Missing optional devices must not hide the rest of the firmware inventory.
+            callback(out, nil, nil, detail)
         elseif result.exitCode ~= 0 or detail then
             callback(nil, detail or (err ~= "" and err) or (out ~= "" and out)
                 or tr("error.exit_code", { code = tostring(result.exitCode) }))
@@ -197,9 +214,15 @@ local function read(key, done, driver, access, path)
     local spec = reads[key]
     run({ spec[1] }, function(output, err)
         local value = output and spec[2](output)
+        local previous = state.readings[key]
+        local unsupported = err and (err:find("EC Response Code: InvalidCommand", 1, true)
+            or err:find("EC Response Code: InvalidParameter", 1, true))
         state.readings[key] = {
             value = value,
             error = if value ~= nil then nil else err or tr("error.no_reading"),
+            unsupported = unsupported ~= nil,
+            last = if not value and previous then previous.value or previous.last else nil,
+            updatedAt = if value ~= nil then os.time() else previous and previous.updatedAt,
         }
         done(value)
     end, driver, access, path)
@@ -208,22 +231,29 @@ end
 local function finishOperation()
     busy = false
     if activeControl then
-        state.completedControls[activeControl.action] = activeControl.nonce
+        local slot = hardware.slot(activeControl.action, activeControl.fan)
+        if state.pending[slot] == activeControl then
+            state.pending[slot] = nil
+            state.errors[slot] = if activeControl.error then activeControl else nil
+        end
         activeControl = nil
     end
     publish()
     if #pendingControls > 0 then
-        local request = table.remove(pendingControls, 1)
-        handle(request.action, request.value, request.fan, request.nonce)
+        dispatch(table.remove(pendingControls, 1))
     end
 end
 
 local function failure(message)
-    state.failed = true
-    noctalia.notifyError("Framework Laptop", message)
+    if activeControl then
+        activeControl.error = message
+        if activeControl.nonce then return end
+    else
+        state.touchscreenError = message
+    end
+    noctalia.notifyError(if desktop then "Framework Desktop" else "Framework Laptop", message)
 end
 
-local laptop12 = model:match("^Laptop 12") ~= nil
 local inhibitPath
 local seenTouchscreen = false
 local appliedDefault
@@ -256,7 +286,8 @@ local function writeTouchscreen(value, remember, done)
         if err then
             failure(err)
         else
-            state.failed = false
+            state.touchscreenError = nil
+            if laptop12 then state.requested.touchscreen = value end
             if remember then saveTouchscreenChoice(value) end
         end
         done()
@@ -306,7 +337,10 @@ local function applyTouchscreenDefault(done)
 end
 
 local function updateTouchscreen(discover, done)
-    if laptop12 then
+    if desktop or laptop16 then
+        done()
+        return
+    elseif laptop12 then
         -- framework_tool can set touch input but cannot report its state.
         state.touchscreen = "unknown"
     else
@@ -329,6 +363,7 @@ local function updateTouchscreen(discover, done)
     -- Dry-run lists paths without sending events. Check BUS_I2C (0018)
     -- here because the legacy udev rule also permits external touchscreens.
     inhibitPath = nil
+    state.touchscreenDisconnected = seenTouchscreen
     appliedDefault = nil
     nextTouchscreenScan = os.time() + (noctalia.getConfig("refresh_interval") or 15)
     local started = noctalia.runAsync({
@@ -343,6 +378,7 @@ local function updateTouchscreen(discover, done)
                     refreshTouchscreen()
                     if state.touchscreen then
                         seenTouchscreen = true
+                        state.touchscreenDisconnected = false
                         applyTouchscreenDefault(done)
                         return
                     end
@@ -358,10 +394,26 @@ local function updateTouchscreen(discover, done)
 end
 
 local function refresh(discover)
-    local keys = { "thermal", "charge", "power", "keyboard", "button" }
+    local keys = { "thermal" }
+    if not desktop then
+        table.insert(keys, "charge")
+        table.insert(keys, "power")
+        table.insert(keys, "button")
+    end
     local driver, access, path = readSettings()
     busy = true
+    if discover then
+        state.refreshing = true
+        publish()
+    end
     local function complete()
+        state.refreshing = false
+        state.accessError = nil
+        local anyReading = false
+        for _, reading in pairs(state.readings) do
+            if reading.value ~= nil then anyReading = true; break end
+        end
+        if not anyReading then state.accessError = state.readings.thermal.error end
         state.readingsUpdatedAt = os.time()
         nextRefresh = state.readingsUpdatedAt + (noctalia.getConfig("refresh_interval") or 15)
         finishOperation()
@@ -375,7 +427,28 @@ local function refresh(discover)
             step(index + 1)
         end, driver, access, path)
     end
-    step(1)
+    -- The Laptop 16 keyboard is a separate USB device. On the 12 the
+    -- replaceable input deck, not the mainboard generation, determines lighting.
+    local function start()
+        if not desktop and not laptop16 and (not laptop12 or state.keyboardController) then
+            table.insert(keys, "keyboard")
+        else
+            state.readings.keyboard = nil
+        end
+        step(1)
+    end
+    if laptop12 and (discover or state.keyboardController == nil) then
+        run({ "--stm32-kbd-info" }, function(output, err)
+            if output then
+                state.keyboardController = output:find("Firmware:", 1, true) ~= nil
+            elseif err and err:find("Not detected", 1, true) then
+                state.keyboardController = false
+            end
+            start()
+        end, driver, access, path)
+    else
+        start()
+    end
 end
 
 local diagnostics = {
@@ -481,20 +554,6 @@ local function available(key)
     return state.readings[key] and state.readings[key].value
 end
 
-local function restoreAuto()
-    busy = true
-    run({ "--autofanctrl" }, function(_, err)
-        if err then
-            failure(tr("error.fan_auto", { error = err }))
-        else
-            state.manual = nil
-            state.firmwareRequested = true
-            state.failed = false
-        end
-        finishOperation()
-    end)
-end
-
 local function write(args, key, expected)
     local driver, access, path = readSettings()
     busy = true
@@ -513,10 +572,11 @@ local function write(args, key, expected)
             end
             if err then
                 failure(err)
-            elseif actual == nil or (expected ~= nil and actual ~= expected) then
+            elseif key == "button" and value and type(expected) == "string" and not value.level then
+                -- EC v0 reports a percentage but not the requested preset.
+                state.requested["button-level"] = activeControl.value
+            elseif actual ~= expected then
                 failure(tr("error.verify_setting"))
-            else
-                state.failed = false
             end
             finishOperation()
         end, driver, access, path)
@@ -529,7 +589,7 @@ local function writeOnly(args)
         if err then
             failure(err)
         else
-            state.failed = false
+            state.requested[activeControl.action] = activeControl.value
         end
         finishOperation()
     end)
@@ -559,40 +619,40 @@ local function setTouchscreen(value)
 end
 
 local function setFan(action, value, fan)
+    local auto = action == "auto"
     local isDuty = action == "fan-duty"
-    local speed = integer(value, 1, if isDuty then 100 else 65535)
+    local speed = not auto and integer(value, 1, if isDuty then 100 else 65535)
     local thermal = available("thermal")
-    if not speed or not thermal or #thermal.fans == 0 then
-        return
-    end
-    local args = { if isDuty then "--fansetduty" else "--fansetrpm" }
-    local target = tr("ui.all_fans")
+    -- Global Auto is also the recovery path when telemetry is unavailable.
+    if not auto and (not speed or not thermal or #thermal.fans == 0) then return end
+    local args = { if auto then "--autofanctrl" elseif isDuty then "--fansetduty" else "--fansetrpm" }
     if fan ~= nil then
-        for _, entry in ipairs(thermal.fans) do
+        for _, entry in ipairs(thermal and thermal.fans or {}) do
             if entry.id == fan then
-                target = entry.name
                 table.insert(args, tostring(fan))
                 break
             end
         end
-        if #args == 1 then
-            return
-        end
+        if #args == 1 then return end
     end
-    table.insert(args, tostring(speed))
+    if not auto then table.insert(args, tostring(speed)) end
     busy = true
     run(args, function(_, err)
         if err then
-            failure(tr("error.fan_override", { error = err }))
+            failure(tr(if auto then "error.fan_auto" else "error.fan_override", { error = err }))
         else
-            state.firmwareRequested = nil
-            state.manual = {
-                label = target .. ": " .. speed .. (if isDuty then "%" else " RPM"),
-                action = action,
-                value = speed,
-                fan = fan,
-            }
-            state.failed = false
+            local request = { action = action, value = speed or nil }
+            local all = hardware.slot(action)
+            state.requested[all] = if fan == nil then request else nil
+            state.errors[all] = nil
+            local known = thermal or (state.readings.thermal and state.readings.thermal.last)
+            for _, entry in ipairs(known and known.fans or {}) do
+                if entry.id ~= nil and (fan == nil or entry.id == fan) then
+                    local slot = hardware.slot(action, entry.id)
+                    state.requested[slot] = request
+                    state.errors[slot] = nil
+                end
+            end
         end
         nextRefresh = 0
         finishOperation()
@@ -634,11 +694,13 @@ local function diagnose(key)
             end
         end)
     else
-        run({ diagnostics[key] }, complete)
+        run({ diagnostics[key] }, function(output, err, _, note)
+            complete(output, err, note)
+        end)
     end
 end
 
-handle = function(action, value, fan, nonce)
+local function handle(action, value, fan, nonce)
     if action == "refresh-auto" then
         if not busy and #pendingControls == 0 and not pendingRefresh and not pendingDiagnostic
             and os.time() < nextRefresh then
@@ -655,6 +717,13 @@ handle = function(action, value, fan, nonce)
         return
     end
     if (action == "diagnostic" or action == "diagnostic-auto") and (value == "battery" or diagnostics[value]) then
+        if value ~= "battery" and not hardware.reports(model, state.keyboardController)[value] then
+            if action == "diagnostic" then
+                state.diagnostic = { key = value, text = tr("ui.not_supported"), failed = true, updatedAt = os.time() }
+                publish()
+            end
+            return
+        end
         if action == "diagnostic-auto" then
             -- Automatic reads are opportunistic and never replace a queued selection.
             if value ~= "stylus" and not busy and #pendingControls == 0 and not pendingDiagnostic and not pendingRefresh then
@@ -670,28 +739,30 @@ handle = function(action, value, fan, nonce)
         end
         return
     end
-    if busy then
-        local last = pendingControls[#pendingControls]
-        local request = { action = action, value = value, fan = fan, nonce = nonce }
-        if nonce and last and last.nonce and last.action == action and last.fan == fan then
-            pendingControls[#pendingControls] = request
-        else
-            table.insert(pendingControls, request)
-        end
-        return
+    local request = { action = action, value = value, fan = fan, nonce = nonce }
+    local slot = hardware.slot(action, fan)
+    local last = pendingControls[#pendingControls]
+    if nonce and last and last.nonce and last == state.pending[slot] then
+        pendingControls[#pendingControls] = request
+    elseif busy then
+        table.insert(pendingControls, request)
     end
-    if nonce then
-        activeControl = { action = action, nonce = nonce }
-    end
-    if action == "auto" then
-        restoreAuto()
-    elseif action == "fan-duty" or action == "fan-rpm" then
+    state.pending[slot] = request
+    state.errors[slot] = nil
+    publish()
+    if not busy then dispatch(request) end
+end
+
+dispatch = function(request)
+    activeControl = request
+    local action, value, fan = request.action, request.value, request.fan
+    if action == "auto" or action == "fan-duty" or action == "fan-rpm" then
         setFan(action, value, fan)
     elseif action == "charge" and available("charge") and integer(value, 25, 100) then
         write({ "--charge-limit", tostring(tonumber(value)) }, "charge", tonumber(value))
     elseif action == "keyboard" and available("keyboard") and integer(value, 0, 100) then
         write({ "--kblight", tostring(tonumber(value)) }, "keyboard", tonumber(value))
-    elseif action == "button" and available("button") and integer(value, 0, 100) then
+    elseif action == "button" and available("button") and available("button").level and integer(value, 0, 100) then
         write({ "--fp-brightness", tostring(tonumber(value)) }, "button", tonumber(value))
     elseif action == "button-level" and available("button") then
         local levels = { auto = "Auto", ["ultra-low"] = "UltraLow", low = "Low", medium = "Medium", high = "High" }
@@ -703,7 +774,8 @@ handle = function(action, value, fan, nonce)
     elseif state.hapticTouchpad and (action == "haptic" or action == "click-force") then
         setTouchpad(action, value)
     end
-    if not busy and activeControl then
+    if not busy and activeControl == request then
+        if request.nonce then failure(tr("ui.unavailable")) end
         finishOperation()
     end
 end
@@ -722,10 +794,7 @@ function update()
     if busy then
         return
     end
-    if #pendingControls > 0 then
-        local request = table.remove(pendingControls, 1)
-        handle(request.action, request.value, request.fan, request.nonce)
-    elseif pendingDiagnostic then
+    if pendingDiagnostic then
         local key = pendingDiagnostic
         pendingDiagnostic = nil
         diagnose(key)

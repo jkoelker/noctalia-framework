@@ -1,42 +1,86 @@
 --!nonstrict
 
+local hardware = require("./hardware.luau")
+local sensorName = require("./thermal_sensors.luau")
+local tr = noctalia.tr
+
 local function render(snapshot)
     local readings = snapshot.readings or {}
     local thermal = readings.thermal and readings.thermal.value
     local limit = readings.charge and readings.charge.value
+    local requested = snapshot.requested or {}
+    local desktop = hardware.isDesktop(snapshot.model)
+    local vertical = barWidget.isVertical()
     local children, rows = {}, {}
-    local maxRpm
-    local stalled = false
-
+    local maxRpm, stalled, manual
+    local function add(key, value)
+        table.insert(rows, { key = key, value = value })
+    end
+    local function glyph(name, color)
+        table.insert(children, ui.glyph({ name = name, size = 16, color = color }))
+    end
+    local function text(value)
+        table.insert(children, ui.label({ text = value }))
+    end
+    local all = requested["fan:all"]
     for _, fan in ipairs(thermal and thermal.fans or {}) do
-        local speed = if fan.stalled then noctalia.tr("ui.stalled") else fan.rpm .. " RPM"
-        table.insert(rows, { key = fan.name, value = speed })
+        add(fan.name, if fan.stalled then tr("ui.stalled") else fan.rpm .. " RPM")
         if fan.stalled then
             stalled = true
         else
             maxRpm = math.max(maxRpm or 0, fan.rpm)
         end
+        local request = requested[hardware.slot("fan-duty", fan.id)]
+        if not all and request and request.action ~= "auto" then
+            manual = true
+            add(tr("ui.last_fan_override"), fan.name .. ": " .. hardware.fanValue(request))
+        end
     end
-    if limit ~= nil then
-        table.insert(rows, { key = noctalia.tr("ui.charge_limit"), value = limit .. "%" })
+    if all and all.action ~= "auto" then
+        manual = true
+        add(tr("ui.last_fan_override"), tr("ui.all_fans") .. ": " .. hardware.fanValue(all))
     end
-    if snapshot.manual then
-        table.insert(rows, { key = noctalia.tr("ui.last_fan_override"), value = snapshot.manual.label })
+    local cpu = hardware.cpu(thermal)
+    if cpu then add(sensorName(snapshot.model, cpu.name), cpu.temp .. " °C") end
+    if limit then add(tr("ui.charge_limit"), limit .. "%") end
+    local error = snapshot.accessError or snapshot.touchscreenError
+    if not error then
+        for _, reading in pairs(readings) do
+            if reading.error and not reading.unsupported then error = reading.error; break end
+        end
     end
+    if not error then
+        for _, request in pairs(snapshot.errors or {}) do error = request.error; break end
+    end
+    if error then add(tr("ui.unavailable"), error) end
+    if snapshot.readingsUpdatedAt then
+        add(tr("detail.Status"), if snapshot.refreshing then tr("ui.refreshing")
+            else tr("ui.updated", { time = hardware.timestamp(snapshot.readingsUpdatedAt) }))
+    else
+        add(tr("detail.Status"), tr("ui.waiting"))
+    end
+    add(tr("ui.left_click"), tr("ui.open_panel"))
+    add(tr("ui.right_click"), tr("ui.refresh_readings"))
 
-    local color = if stalled or snapshot.failed then "error"
-        elseif snapshot.manual then "primary" else "on_surface"
-    table.insert(children, ui.glyph({ name = "device-laptop", size = 16, color = color }))
-    if maxRpm ~= nil and noctalia.getConfig("show_fan_speed") ~= false then
-        table.insert(children, ui.label({ text = maxRpm .. " RPM", color = color }))
+    glyph(if desktop then "device-desktop" else "device-laptop")
+    if stalled or error then glyph("alert-triangle", "error") end
+    if manual then glyph("adjustments-horizontal", "primary") end
+    if noctalia.getConfig("show_fan_speed") ~= false then
+        if stalled then
+            if not vertical then text(tr("ui.stalled")) end
+        elseif maxRpm then
+            if vertical then
+                text(if maxRpm >= 1000 then string.format("%.1fk", maxRpm / 1000) else tostring(maxRpm))
+                text("RPM")
+            else
+                text(maxRpm .. " RPM")
+            end
+        end
     end
-    if limit ~= nil and noctalia.getConfig("show_charge_limit") ~= false then
-        table.insert(children, ui.label({ text = "≤" .. limit .. "%" }))
-    end
-
-    local container = if barWidget.isVertical() then ui.column else ui.row
-    barWidget.render(container({ gap = 5, align = "center" }, children))
-    barWidget.setTooltip(if #rows > 0 then rows else noctalia.tr("ui.bar_tooltip"))
+    if limit and noctalia.getConfig("show_charge_limit") ~= false then text("≤" .. limit .. "%") end
+    local container = if vertical then ui.column else ui.row
+    barWidget.render(container({ gap = if vertical then 3 else 5, align = "center" }, children))
+    barWidget.setTooltip(rows)
 end
 
 noctalia.state.watch("snapshot", function(value) render(value or {}) end)
